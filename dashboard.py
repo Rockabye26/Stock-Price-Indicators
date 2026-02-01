@@ -6,6 +6,7 @@ from alpha_vantage.fundamentaldata import FundamentalData
 import os
 import streamlit as st
 import numpy as np
+import pandas as pd
 import yfinance as yf
 from dotenv import load_dotenv
 from stocknews import StockNews
@@ -39,6 +40,55 @@ def load_data():
         data.reset_index(inplace=True)
     return data
 
+
+def find_adj_close_column(df):
+    cols = list(df.columns)
+    # create normalized names for robust matching (keep original object for selection)
+    normalized = []
+    for col in cols:
+        if isinstance(col, tuple):
+            name = " ".join([str(c) for c in col]).strip()
+        else:
+            name = str(col)
+        normalized.append((col, name.lower()))
+
+    # look for obvious patterns: contains both 'adj' and 'close'
+    for col, name in normalized:
+        if "adj" in name and "close" in name:
+            return col
+
+    # look for exact phrases
+    phrases = ["adj close", "adjusted close", "adjclose", "adj_close"]
+    for col, name in normalized:
+        for p in phrases:
+            if p in name:
+                return col
+
+    # fall back to any column containing 'close' (prefer non-volume)
+    for col, name in normalized:
+        if "close" in name and "volume" not in name:
+            return col
+
+    return None
+
+
+def find_column_by_keyword(df, keyword, exclude_kw=None):
+    """Return the first column (possibly a tuple) whose name contains keyword.
+    exclude_kw: optional string to avoid columns (e.g., 'volume')."""
+    cols = list(df.columns)
+    normalized = []
+    for col in cols:
+        if isinstance(col, tuple):
+            name = " ".join([str(c) for c in col]).strip()
+        else:
+            name = str(col)
+        normalized.append((col, name.lower()))
+
+    for col, name in normalized:
+        if keyword in name and (exclude_kw is None or exclude_kw not in name):
+            return col
+    return None
+
 # %% [markdown]
 # ### Stock Overview
 
@@ -46,13 +96,24 @@ def load_data():
 
 
 def plot_ticker_data(data):
+    # ensure dates are datetimes and data is sorted
+    data = data.copy()
+    date_col = find_column_by_keyword(data, "date") or "Date"
+    data[date_col] = pd.to_datetime(data[date_col])
+    data.sort_values(date_col, inplace=True)
+
+    # find price columns (handles MultiIndex)
+    open_col = find_column_by_keyword(data, "open") or "Open"
+    close_col = find_column_by_keyword(data, "close") or "Close"
+    adj_col = find_adj_close_column(data)
+
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=data["Date"],
-                  y=data["Open"], name="Stock Open"))
-    fig.add_trace(go.Scatter(x=data["Date"],
-                  y=data["Close"], name="Stock Close"))
-    fig.add_trace(go.Scatter(x=data["Date"],
-                  y=data["Adj Close"], name="Adj. Close"))
+    fig.add_trace(go.Scatter(x=data[date_col], y=data[open_col], name="Stock Open", mode="lines", line={"width": 1.5}))
+    fig.add_trace(go.Scatter(x=data[date_col], y=data[close_col], name="Stock Close", mode="lines", line={"width": 1.5}))
+    if adj_col is not None:
+        fig.add_trace(go.Scatter(x=data[date_col], y=data[adj_col], name="Adj. Close", mode="lines", line={"width": 2}))
+    else:
+        st.warning("Adjusted Close column not found; using Close-only plot.")
     fig.layout.update(xaxis_rangeslider_visible=True)
     st.plotly_chart(fig)
 
@@ -87,8 +148,16 @@ def current():
 
     # plot stock data
     st.subheader("Stock Analysis")
-    data_copy = data
-    data_copy["% Change"] = data["Adj Close"] / data["Adj Close"].shift(1) - 1
+    data_copy = data.copy()
+    # find a numeric price column for returns
+    base_col = find_adj_close_column(data_copy) or find_column_by_keyword(data_copy, "close") or "Close"
+    if isinstance(base_col, tuple) and base_col not in data_copy.columns:
+        base_col = base_col
+    if base_col not in data_copy.columns:
+        st.error("Could not find a Close or Adjusted Close column to compute % Change.")
+        return
+
+    data_copy["% Change"] = data_copy[base_col].astype(float) / data_copy[base_col].shift(1).astype(float) - 1
     data_copy.dropna(inplace=True)
     st.write(data_copy)
 
@@ -103,10 +172,14 @@ def current():
 
 @st.cache_resource
 def get_balance_sheet(_fd):
-    balance_sheet = _fd.get_balance_sheet_annual(ticker)[0]
-    if balance_sheet.empty:
-        st.error("Invalid Ticker", icon="🚨")
-        return
+    try:
+        balance_sheet = _fd.get_balance_sheet_annual(ticker)[0]
+    except Exception as e:
+        st.warning(f"Balance sheet unavailable: {e}")
+        return None
+    if balance_sheet is None or getattr(balance_sheet, "empty", False):
+        st.warning("Balance sheet data not available.")
+        return None
     bs = balance_sheet.T[2:]
     bs.columns = list(balance_sheet.T.iloc[0])
     return bs
@@ -116,10 +189,14 @@ def get_balance_sheet(_fd):
 
 @st.cache_resource
 def get_income_statement(_fd):
-    income_statement = _fd.get_income_statement_annual(ticker)[0]
-    if income_statement.empty:
-        st.error("Invalid Ticker", icon="🚨")
-        return
+    try:
+        income_statement = _fd.get_income_statement_annual(ticker)[0]
+    except Exception as e:
+        st.warning(f"Income statement unavailable: {e}")
+        return None
+    if income_statement is None or getattr(income_statement, "empty", False):
+        st.warning("Income statement data not available.")
+        return None
     ics = income_statement.T[2:]
     return ics
 
@@ -128,13 +205,8 @@ def get_income_statement(_fd):
 
 @st.cache_data
 def get_cashflow_statement(_fd):
-    cash_flow = _fd.get_cash_flow_annual(ticker)[0]
-    if cash_flow.empty:
-        st.error("Invalid Ticker", icon="🚨")
-        return
-    cf = cash_flow.T[2:]
-    cf.columns = list(cash_flow.T.iloc[0])
-    return cf
+    # Cash flow statement removed (AlphaVantage rate limits / premium endpoint)
+    return None
 
 
 # %%
@@ -146,25 +218,37 @@ def fundamental():
         return
 
     # load api
-    key = os.getenv("ALPHAVANTAGE_KEY")
-    fd = FundamentalData(key, output_format="pandas")
-    if not fd:
-        st.error("API Limit Exceeded", icon="🚨")
+    # try multiple env var names then prompt the user (secure input)
+    key = os.getenv("ALPHAVANTAGE_KEY") or os.getenv("ALPHAVANTAGE_API_KEY")
+    if not key:
+        key = st.text_input("AlphaVantage API key (optional)", type="password")
+    if not key:
+        st.error("AlphaVantage API key not provided. Set env var ALPHAVANTAGE_API_KEY or enter it here.", icon="🚨")
         return
 
-    # accounting data
+    fd = FundamentalData(key, output_format="pandas")
+    if not fd:
+        st.error("API Limit Exceeded or invalid API key", icon="🚨")
+        return
+
+    # accounting data (skip sections that fail due to rate limits)
     st.subheader("Balance Sheet")
     with st.spinner("Loading data..."):
         bs = get_balance_sheet(fd)
-        st.write(bs)
+        if bs is None:
+            st.info("Balance sheet unavailable (API key missing/limit).")
+        else:
+            st.write(bs)
+
     st.subheader("Income Statement")
     with st.spinner("Loading data..."):
         ics = get_income_statement(fd)
-        st.write(ics)
-    st.subheader("Cash Flow Statement")
-    with st.spinner("Loading data..."):
-        cf = get_cashflow_statement(fd)
-        st.write(cf)
+        if ics is None:
+            st.info("Income statement unavailable (API key missing/limit).")
+        else:
+            st.write(ics)
+
+    # Cash flow statement removed per user request.
 
 # %% [markdown]
 # ### Stock Forecast Information
@@ -206,8 +290,21 @@ def forecast():
         st.error("Invalid Ticker", icon="🚨")
         return
 
-    df_train = data[["Date", "Close"]]
-    df_train = df_train.rename(columns={"Date": "ds", "Close": "y"})
+    # build training frame, handling MultiIndex columns
+    date_col = find_column_by_keyword(data, "date") or "Date"
+    close_col = find_column_by_keyword(data, "close") or "Close"
+    if date_col not in data.columns or close_col not in data.columns:
+        st.error("Could not find Date or Close columns for forecasting.")
+        return
+
+    # build df_train explicitly to avoid MultiIndex rename issues
+    ds_series = pd.to_datetime(data[date_col])
+    y_series = pd.to_numeric(data[close_col], errors="coerce")
+    df_train = pd.DataFrame({"ds": ds_series, "y": y_series})
+    df_train.dropna(inplace=True)
+    if df_train.empty:
+        st.error("Training data for Prophet is empty after coercion.")
+        return
     model = Prophet()
 
     with st.spinner("Loading data..."):
