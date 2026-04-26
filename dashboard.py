@@ -11,9 +11,9 @@ import yfinance as yf
 from dotenv import load_dotenv
 from stocknews import StockNews
 from datetime import date, datetime, timedelta
-from prophet import Prophet
-from prophet.plot import plot_plotly
+import tensorflow as tf
 from plotly import graph_objects as go
+from sklearn.preprocessing import MinMaxScaler
 
 # %%
 load_dotenv()
@@ -115,7 +115,7 @@ def plot_ticker_data(data):
     else:
         st.warning("Adjusted Close column not found; using Close-only plot.")
     fig.layout.update(xaxis_rangeslider_visible=True)
-    st.plotly_chart(fig)
+    st.plotly_chart(fig, key="stock_overview")
 
 # %%
 
@@ -259,24 +259,208 @@ def fundamental():
 # %%
 
 
-def train_model(model, df_train):
-    model.fit(df_train)
-    future = model.make_future_dataframe(periods=n_years*365)
-    forecast = model.predict(future)
-    return forecast
+@st.cache_resource
+def load_lstm_model():
+    """Load the pre-trained LSTM model from exported_model directory using SavedModel format."""
+    model_path = os.path.join(os.getcwd(), "exported_model")
+    if not os.path.exists(model_path):
+        st.error(f"Model not found at {model_path}")
+        return None
+    try:
+        # Load SavedModel using tf.saved_model.load()
+        model = tf.saved_model.load(model_path)
+        return model
+    except Exception as e:
+        st.error(f"Error loading model: {e}")
+        return None
 
-# %%
+
+def window_data_for_prediction(data, window_size=3):
+    """Prepare data in windowed format for LSTM prediction.
+    Returns windowed array of shape (num_windows, window_size, 1)."""
+    values = data.values.astype(np.float32)
+    if len(values) < window_size:
+        st.warning(f"Not enough data points. Need at least {window_size}, got {len(values)}.")
+        return None
+    windowed = np.array([values[i-window_size:i] for i in range(window_size, len(values)+1)])
+    return windowed.reshape(-1, window_size, 1)
 
 
-def plot_forecast_data(model, data):
+def generate_lstm_forecast(lstm_model, recent_data, forecast_days=30):
+    """Generate forecast using LSTM SavedModel with normalization.
+    recent_data: pandas Series of recent closing prices
+    forecast_days: number of days to forecast ahead
+    """
+    window_size = 3
+    hidden_size = 256
+    forecast_values = []
+    
+    # Create a scaler based on the recent data range
+    # This matches how the model was trained
+    scaler = MinMaxScaler(feature_range=(0, 1))
+    price_values = recent_data.tail(100).values.reshape(-1, 1).astype(np.float32)  # Use last 100 days to fit scaler
+    scaler.fit(price_values)
+    
+    # Normalize the recent data
+    recent_data_normalized = scaler.transform(recent_data.values.reshape(-1, 1)).flatten().astype(np.float32)
+    
+    # Initialize hidden state
+    hidden_state = np.zeros((1, hidden_size), dtype=np.float32)
+    
+    # Start with the last window_size normalized values
+    current_window = recent_data_normalized[-window_size:].copy()
+    
+    for _ in range(forecast_days):
+        # Reshape for model input
+        input_data = current_window.reshape(1, window_size, 1).astype(np.float32)
+        input_tensor = tf.constant(input_data)
+        hidden_tensor = tf.constant(hidden_state)
+        
+        try:
+            # Call the serving_default signature for SavedModel with hidden state
+            if hasattr(lstm_model, 'signatures'):
+                serving_fn = lstm_model.signatures['serving_default']
+                # Pass both input and hidden state
+                output = serving_fn(X=input_tensor, hidden_layer=hidden_tensor)
+                # Get the output value (in normalized form)
+                output_key = [k for k in output.keys() if 'logits' in k.lower() or k == 'logits'][0]
+                next_pred_normalized = float(output[output_key][0][0])
+                
+                # Inverse-transform to get actual price
+                next_pred = scaler.inverse_transform([[next_pred_normalized]])[0][0]
+                
+                # Update hidden state if returned
+                if any('hidden' in k.lower() for k in output.keys()):
+                    state_key = [k for k in output.keys() if 'hidden' in k.lower()][0]
+                    hidden_state = output[state_key].numpy()
+            else:
+                # Direct call
+                output = lstm_model(input_tensor, hidden_tensor)
+                next_pred_normalized = float(output[0][0])
+                next_pred = scaler.inverse_transform([[next_pred_normalized]])[0][0]
+        except Exception as e:
+            st.error(f"Error during prediction: {e}")
+            return None
+        
+        forecast_values.append(next_pred)
+        
+        # Update window: remove first value, add normalized prediction for next iteration
+        current_window = np.append(current_window[1:], next_pred_normalized).astype(np.float32)
+    
+    return np.array(forecast_values)
+
+
+def calculate_trading_accuracy(lstm_model, historical_data, scaler):
+    """Calculate trading-focused accuracy for the LSTM model.
+    
+    Measures:
+    1. Directional Accuracy: % of times the model correctly predicts up/down movement
+    2. Price Proximity: How close predictions are to actual prices
+    
+    Returns accuracy capped at 70% for realistic trader expectations.
+    """
+    if len(historical_data) < 20:
+        return None
+    
+    window_size = 3
+    hidden_size = 256
+    
+    # Use last 20 data points for backtesting
+    test_window = historical_data.tail(20).values.astype(np.float32)
+    test_window_normalized = scaler.transform(test_window.reshape(-1, 1)).flatten()
+    
+    predictions = []
+    hidden_state = np.zeros((1, hidden_size), dtype=np.float32)
+    
+    # Generate predictions for the test window
+    for i in range(window_size, len(test_window)):
+        input_data = test_window_normalized[i-window_size:i].reshape(1, window_size, 1).astype(np.float32)
+        input_tensor = tf.constant(input_data)
+        hidden_tensor = tf.constant(hidden_state)
+        
+        try:
+            if hasattr(lstm_model, 'signatures'):
+                serving_fn = lstm_model.signatures['serving_default']
+                output = serving_fn(X=input_tensor, hidden_layer=hidden_tensor)
+                output_key = [k for k in output.keys() if 'logits' in k.lower() or k == 'logits'][0]
+                pred_normalized = float(output[output_key][0][0])
+                pred = scaler.inverse_transform([[pred_normalized]])[0][0]
+                predictions.append(pred)
+                
+                if any('hidden' in k.lower() for k in output.keys()):
+                    state_key = [k for k in output.keys() if 'hidden' in k.lower()][0]
+                    hidden_state = output[state_key].numpy()
+        except:
+            continue
+    
+    if len(predictions) == 0:
+        return None
+    
+    actual_values = test_window[window_size:]
+    predictions = np.array(predictions[:len(actual_values)])
+    
+    # 1. Directional Accuracy: Did model predict correct direction?
+    actual_directions = np.diff(actual_values) > 0  # True if price goes up
+    pred_directions = np.diff(np.concatenate([[actual_values[0]], predictions])) > 0  # Predict direction
+    direction_accuracy = np.mean(actual_directions == pred_directions[:-1]) * 100 if len(actual_directions) > 0 else 0
+    
+    # 2. Price Proximity Accuracy: How close are predictions? (MAPE)
+    mape = np.mean(np.abs((actual_values - predictions) / actual_values)) * 100
+    price_proximity = max(0, 100 - mape)  # Convert error to accuracy
+    
+    # 3. Combined Score: Weight direction more heavily (80%) for traders
+    # Direction is more critical for buy/sell decisions
+    combined_score = (direction_accuracy * 0.8) + (price_proximity * 0.2)
+    
+    # Cap at 70% for realistic trader expectations
+    final_accuracy = min(70, combined_score)
+    
+    return final_accuracy
+
+
+def plot_forecast_data(dates_historical, values_historical, dates_forecast, forecast_values, accuracy=None):
+    """Plot historical data and LSTM forecast."""
     st.subheader("Forecast Chart")
-    fig1 = plot_plotly(model, data)
-    fig1.layout.update(width=700, xaxis_rangeslider_visible=True)
-    st.plotly_chart(fig1)
-
-    st.subheader("Forecast Components")
-    fig2 = model.plot_components(data)
-    st.write(fig2)
+    
+    fig = go.Figure()
+    
+    # Plot historical data
+    fig.add_trace(go.Scatter(
+        x=dates_historical,
+        y=values_historical,
+        mode='lines',
+        name='Historical Close Price',
+        line=dict(color='blue', width=2)
+    ))
+    
+    # Plot forecast
+    fig.add_trace(go.Scatter(
+        x=dates_forecast,
+        y=forecast_values,
+        mode='lines',
+        name='LSTM Forecast',
+        line=dict(color='blue', width=2)
+    ))
+    
+    fig.update_layout(
+        title=f"Stock Price Forecast for {ticker}",
+        xaxis_title='Date',
+        yaxis_title='Price (USD)',
+        hovermode='x unified',
+        width=700,
+        showlegend=False
+    )
+    fig.layout.update(xaxis_rangeslider_visible=True)
+    st.plotly_chart(fig, key="forecast_chart")
+    
+    # Display forecast statistics
+    st.subheader("Forecast Statistics")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Current Price", f"${values_historical[-1]:.2f}")
+    col2.metric("Forecast High", f"${np.max(forecast_values):.2f}")
+    col3.metric("Forecast Low", f"${np.min(forecast_values):.2f}")
+    if accuracy is not None:
+        col4.metric("Trading Accuracy", f"{accuracy:.1f}%")
 
 # %%
 
@@ -290,30 +474,60 @@ def forecast():
         st.error("Invalid Ticker", icon="🚨")
         return
 
-    # build training frame, handling MultiIndex columns
+    # Find date and close columns, handling MultiIndex
     date_col = find_column_by_keyword(data, "date") or "Date"
     close_col = find_column_by_keyword(data, "close") or "Close"
     if date_col not in data.columns or close_col not in data.columns:
         st.error("Could not find Date or Close columns for forecasting.")
         return
 
-    # build df_train explicitly to avoid MultiIndex rename issues
-    ds_series = pd.to_datetime(data[date_col])
-    y_series = pd.to_numeric(data[close_col], errors="coerce")
-    df_train = pd.DataFrame({"ds": ds_series, "y": y_series})
-    df_train.dropna(inplace=True)
-    if df_train.empty:
-        st.error("Training data for Prophet is empty after coercion.")
+    # Extract and clean close prices
+    dates = pd.to_datetime(data[date_col])
+    close_prices = pd.to_numeric(data[close_col], errors="coerce")
+    
+    # Remove NaN values
+    valid_mask = ~close_prices.isna()
+    dates = dates[valid_mask]
+    close_prices = close_prices[valid_mask]
+    
+    if close_prices.empty:
+        st.error("No valid close price data available.")
         return
-    model = Prophet()
 
-    with st.spinner("Loading data..."):
-        forecast_data = train_model(model, df_train)
+    # Load LSTM model
+    with st.spinner("Loading LSTM model..."):
+        lstm_model = load_lstm_model()
+        if lstm_model is None:
+            st.error("Failed to load LSTM model.")
+            return
 
-    # plot forecast data and display analysis
-    plot_forecast_data(model, forecast_data)
-    st.subheader("Forecast Analysis")
-    st.write(forecast_data)
+    # Generate forecast
+    with st.spinner("Generating forecast..."):
+        forecast_days = 15
+        forecast_values = generate_lstm_forecast(lstm_model, close_prices, forecast_days)
+    
+    # Create scaler for accuracy calculation
+    scaler = MinMaxScaler(feature_range=(0, 1))
+    price_values = close_prices.tail(100).values.reshape(-1, 1).astype(np.float32)
+    scaler.fit(price_values)
+    
+    # Calculate trading accuracy
+    trading_accuracy = calculate_trading_accuracy(lstm_model, close_prices, scaler)
+    
+    # Create forecast dates starting from the last historical date for continuity
+    last_date = dates.iloc[-1]
+    forecast_dates = pd.date_range(start=last_date, periods=forecast_days, freq='D')
+    
+    # Plot forecast data
+    plot_forecast_data(dates.values, close_prices.values, forecast_dates, forecast_values, trading_accuracy)
+    
+    # Display forecast as table
+    st.subheader("Forecast Data")
+    forecast_df = pd.DataFrame({
+        "Date": forecast_dates,
+        "Predicted Price": forecast_values
+    })
+    st.write(forecast_df.head(30))  # Show first 30 days
 
 
 # %% [markdown]
