@@ -95,7 +95,7 @@ def find_column_by_keyword(df, keyword, exclude_kw=None):
 # %%
 
 
-def plot_ticker_data(data):
+def plot_ticker_data(data, selected_indicators=None, indicators_data=None):
     # ensure dates are datetimes and data is sorted
     data = data.copy()
     date_col = find_column_by_keyword(data, "date") or "Date"
@@ -114,11 +114,160 @@ def plot_ticker_data(data):
         fig.add_trace(go.Scatter(x=data[date_col], y=data[adj_col], name="Adj. Close", mode="lines", line={"width": 2}))
     else:
         st.warning("Adjusted Close column not found; using Close-only plot.")
+    
+    # Add technical indicators if provided
+    if selected_indicators and indicators_data:
+        if 'RSI' in selected_indicators and indicators_data.get('RSI') is not None:
+            fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['RSI'], name="RSI(14)", mode="lines", 
+                                    line=dict(width=1.5, dash='dash'), yaxis="y2"))
+        
+        if 'EMA' in selected_indicators:
+            if indicators_data.get('EMA_12') is not None:
+                fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['EMA_12'], name="EMA(12)", 
+                                        mode="lines", line=dict(width=1.5, dash='dot')))
+            if indicators_data.get('EMA_26') is not None:
+                fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['EMA_26'], name="EMA(26)", 
+                                        mode="lines", line=dict(width=1.5, dash='dot')))
+        
+        if 'MACD' in selected_indicators and indicators_data.get('MACD') is not None:
+            fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['MACD'], name="MACD", 
+                                    mode="lines", line=dict(width=1.5), yaxis="y2"))
+        
+        if 'Bollinger Bands' in selected_indicators:
+            if indicators_data.get('BB_Upper') is not None:
+                fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['BB_Upper'], name="BB Upper", 
+                                        mode="lines", line=dict(width=1, dash='dash', color='rgba(255,0,0,0.3)')))
+            if indicators_data.get('BB_Lower') is not None:
+                fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['BB_Lower'], name="BB Lower", 
+                                        mode="lines", line=dict(width=1, dash='dash', color='rgba(255,0,0,0.3)'),
+                                        fill='tonexty'))
+        
+        if 'ATR' in selected_indicators and indicators_data.get('ATR') is not None:
+            fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['ATR'], name="ATR(14)", 
+                                    mode="lines", line=dict(width=1.5, dash='dash'), yaxis="y2"))
+        
+        if 'ADX' in selected_indicators and indicators_data.get('ADX') is not None:
+            fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['ADX'], name="ADX(14)", 
+                                    mode="lines", line=dict(width=1.5, dash='dash'), yaxis="y2"))
+    
     fig.layout.update(xaxis_rangeslider_visible=True)
+    # Add secondary y-axis for oscillators
+    fig.update_layout(
+        yaxis2=dict(
+            title="Oscillators",
+            overlaying="y",
+            side="right"
+        )
+    )
     st.plotly_chart(fig, key="stock_overview")
+
+# %% [markdown]
+# ### Technical Indicators Calculation
 
 # %%
 
+def calculate_indicators_for_series(prices):
+    """Calculate technical indicators for a price series (close prices only).
+    
+    Used for forecast data where we only have close prices.
+    """
+    close = pd.Series(prices)
+    indicators = {}
+    
+    # RSI (Relative Strength Index) - 14 period
+    delta = close.diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+    rs = gain / loss
+    indicators['RSI'] = 100 - (100 / (1 + rs))
+    
+    # EMA (Exponential Moving Average)
+    indicators['EMA_12'] = close.ewm(span=12, adjust=False).mean()
+    indicators['EMA_26'] = close.ewm(span=26, adjust=False).mean()
+    
+    # MACD (Moving Average Convergence Divergence)
+    indicators['MACD'] = indicators['EMA_12'] - indicators['EMA_26']
+    indicators['MACD_Signal'] = indicators['MACD'].ewm(span=9, adjust=False).mean()
+    
+    # Bollinger Bands (20-period, 2 std)
+    sma = close.rolling(window=20).mean()
+    std = close.rolling(window=20).std()
+    indicators['BB_Upper'] = sma + (std * 2)
+    indicators['BB_Middle'] = sma
+    indicators['BB_Lower'] = sma - (std * 2)
+    
+    # ATR - for forecast we use price volatility proxy (simplified)
+    # Using rolling std as a volatility measure
+    indicators['ATR'] = close.pct_change().rolling(14).std() * 100
+    
+    # ADX - simplified version using price momentum
+    momentum = close.diff()
+    indicators['ADX'] = momentum.rolling(14).mean().abs() * 100 / (close.rolling(14).std() + 1e-10)
+    
+    return indicators
+
+
+def calculate_technical_indicators(data, date_col, close_col, high_col, low_col):
+    """Calculate technical indicators from OHLC data without external libraries.
+    
+    Implements: RSI, MACD, EMA, Bollinger Bands, ATR, ADX using numpy/pandas only.
+    """
+    df = data.copy()
+    df[date_col] = pd.to_datetime(df[date_col])
+    df = df.sort_values(date_col).reset_index(drop=True)
+    
+    # Extract prices
+    close = pd.to_numeric(df[close_col], errors='coerce')
+    high = pd.to_numeric(df[high_col], errors='coerce') if high_col and high_col in df.columns else close
+    low = pd.to_numeric(df[low_col], errors='coerce') if low_col and low_col in df.columns else close
+    
+    indicators = {}
+    
+    # RSI (Relative Strength Index) - 14 period
+    delta = close.diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+    rs = gain / loss
+    indicators['RSI'] = 100 - (100 / (1 + rs))
+    
+    # EMA (Exponential Moving Average)
+    indicators['EMA_12'] = close.ewm(span=12, adjust=False).mean()
+    indicators['EMA_26'] = close.ewm(span=26, adjust=False).mean()
+    
+    # MACD (Moving Average Convergence Divergence)
+    indicators['MACD'] = indicators['EMA_12'] - indicators['EMA_26']
+    indicators['MACD_Signal'] = indicators['MACD'].ewm(span=9, adjust=False).mean()
+    
+    # Bollinger Bands (20-period, 2 std)
+    sma = close.rolling(window=20).mean()
+    std = close.rolling(window=20).std()
+    indicators['BB_Upper'] = sma + (std * 2)
+    indicators['BB_Middle'] = sma
+    indicators['BB_Lower'] = sma - (std * 2)
+    
+    # ATR (Average True Range) - 14 period
+    high_low = high - low
+    high_close = np.abs(high - close.shift())
+    low_close = np.abs(low - close.shift())
+    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    indicators['ATR'] = tr.rolling(14).mean()
+    
+    # ADX (Average Directional Index) - 14 period
+    plus_dm = high.diff().where(high.diff() > 0, 0)
+    minus_dm = -low.diff().where(low.diff() < 0, 0)
+    plus_di = 100 * (plus_dm.rolling(14).mean() / indicators['ATR'])
+    minus_di = 100 * (minus_dm.rolling(14).mean() / indicators['ATR'])
+    di_diff = np.abs(plus_di - minus_di)
+    di_sum = plus_di + minus_di
+    adx_raw = 100 * di_diff / di_sum
+    
+    # Smooth ADX with EMA
+    indicators['ADX'] = adx_raw.ewm(span=14, adjust=False).mean()
+    
+    return indicators
+
+
+# %%
 
 def get_metrics(data_copy):
     annual_return = data_copy["% Change"].mean()*252*100  # 252 is trading days
@@ -142,9 +291,33 @@ def current():
         st.error("Invalid Ticker", icon="🚨")
         return
 
-    # plot ticker data
+    # Technical Indicators Selection
+    st.subheader("Technical Indicators")
+    col1, col2 = st.columns(2)
+    
+    available_indicators = ['RSI', 'MACD', 'EMA', 'Bollinger Bands', 'ATR', 'ADX']
+    selected_indicators = col1.multiselect(
+        "Select indicators to display:",
+        available_indicators,
+        default=[]  # None selected by default
+    )
+    
+    # Calculate indicators if any are selected
+    indicators_data = {}
+    if selected_indicators:
+        date_col = find_column_by_keyword(data, "date") or "Date"
+        close_col = find_column_by_keyword(data, "close") or "Close"
+        high_col = find_column_by_keyword(data, "high") or "High"
+        low_col = find_column_by_keyword(data, "low") or "Low"
+        
+        try:
+            indicators_data = calculate_technical_indicators(data, date_col, close_col, high_col, low_col)
+        except Exception as e:
+            st.warning(f"Could not calculate indicators: {e}")
+
+    # plot ticker data with indicators
     st.subheader("Time Series Chart")
-    plot_ticker_data(data)
+    plot_ticker_data(data, selected_indicators, indicators_data)
 
     # plot stock data
     st.subheader("Stock Analysis")
@@ -418,8 +591,9 @@ def calculate_trading_accuracy(lstm_model, historical_data, scaler):
     return final_accuracy
 
 
-def plot_forecast_data(dates_historical, values_historical, dates_forecast, forecast_values, accuracy=None):
-    """Plot historical data and LSTM forecast."""
+def plot_forecast_data(dates_historical, values_historical, dates_forecast, forecast_values, accuracy=None, 
+                       selected_indicators=None, indicators_data=None, forecast_indicators_data=None):
+    """Plot historical data, LSTM forecast, and technical indicators."""
     st.subheader("Forecast Chart")
     
     fig = go.Figure()
@@ -442,13 +616,107 @@ def plot_forecast_data(dates_historical, values_historical, dates_forecast, fore
         line=dict(color='blue', width=2)
     ))
     
+    # Add technical indicators to historical data
+    if selected_indicators and indicators_data:
+        # Only plot indicators for historical dates
+        historical_dates = dates_historical[:len(dates_historical)]
+        
+        if 'RSI' in selected_indicators and indicators_data.get('RSI') is not None:
+            rsi_hist = indicators_data['RSI'][:len(dates_historical)]
+            fig.add_trace(go.Scatter(x=historical_dates, y=rsi_hist, name="RSI(14)", mode="lines",
+                                    line=dict(width=1.5, dash='dash'), yaxis="y2"))
+        
+        if 'EMA' in selected_indicators:
+            if indicators_data.get('EMA_12') is not None:
+                ema12_hist = indicators_data['EMA_12'][:len(dates_historical)]
+                fig.add_trace(go.Scatter(x=historical_dates, y=ema12_hist, name="EMA(12)",
+                                        mode="lines", line=dict(width=1.5, dash='dot')))
+            if indicators_data.get('EMA_26') is not None:
+                ema26_hist = indicators_data['EMA_26'][:len(dates_historical)]
+                fig.add_trace(go.Scatter(x=historical_dates, y=ema26_hist, name="EMA(26)",
+                                        mode="lines", line=dict(width=1.5, dash='dot')))
+        
+        if 'MACD' in selected_indicators and indicators_data.get('MACD') is not None:
+            macd_hist = indicators_data['MACD'][:len(dates_historical)]
+            fig.add_trace(go.Scatter(x=historical_dates, y=macd_hist, name="MACD",
+                                    mode="lines", line=dict(width=1.5), yaxis="y2"))
+        
+        if 'Bollinger Bands' in selected_indicators:
+            if indicators_data.get('BB_Upper') is not None:
+                bb_upper = indicators_data['BB_Upper'][:len(dates_historical)]
+                bb_lower = indicators_data['BB_Lower'][:len(dates_historical)] if indicators_data.get('BB_Lower') is not None else None
+                fig.add_trace(go.Scatter(x=historical_dates, y=bb_upper, name="BB Upper",
+                                        mode="lines", line=dict(width=1, dash='dash', color='rgba(255,0,0,0.3)')))
+                if bb_lower is not None:
+                    fig.add_trace(go.Scatter(x=historical_dates, y=bb_lower, name="BB Lower",
+                                            mode="lines", line=dict(width=1, dash='dash', color='rgba(255,0,0,0.3)'),
+                                            fill='tonexty'))
+    
+    # Add forecast indicators
+    if selected_indicators and forecast_indicators_data:
+        if 'RSI' in selected_indicators and forecast_indicators_data.get('RSI') is not None:
+            fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['RSI'], 
+                                    name="RSI(14)", mode="lines",
+                                    line=dict(width=1.5, dash='dash'), yaxis="y2"))
+        
+        if 'EMA' in selected_indicators:
+            if forecast_indicators_data.get('EMA_12') is not None:
+                fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['EMA_12'], 
+                                        name="EMA(12)", mode="lines",
+                                        line=dict(width=1.5, dash='dot')))
+            if forecast_indicators_data.get('EMA_26') is not None:
+                fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['EMA_26'], 
+                                        name="EMA(26)", mode="lines",
+                                        line=dict(width=1.5, dash='dot')))
+        
+        if 'MACD' in selected_indicators and forecast_indicators_data.get('MACD') is not None:
+            fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['MACD'], 
+                                    name="MACD", mode="lines",
+                                    line=dict(width=1.5), yaxis="y2"))
+        
+        if 'Bollinger Bands' in selected_indicators:
+            if forecast_indicators_data.get('BB_Upper') is not None:
+                fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['BB_Upper'], 
+                                        name="BB Upper", mode="lines",
+                                        line=dict(width=1, dash='dash', color='rgba(255,0,0,0.3)')))
+            if forecast_indicators_data.get('BB_Lower') is not None:
+                fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['BB_Lower'], 
+                                        name="BB Lower", mode="lines",
+                                        line=dict(width=1, dash='dash', color='rgba(255,0,0,0.3)'),
+                                        fill='tonexty'))
+        
+        if 'ATR' in selected_indicators and forecast_indicators_data.get('ATR') is not None:
+            fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['ATR'], 
+                                    name="ATR(14)", mode="lines",
+                                    line=dict(width=1.5, dash='dash'), yaxis="y2"))
+        
+        if 'ADX' in selected_indicators and forecast_indicators_data.get('ADX') is not None:
+            fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['ADX'], 
+                                    name="ADX(14)", mode="lines",
+                                    line=dict(width=1.5, dash='dash'), yaxis="y2"))
+        
+        if 'ATR' in selected_indicators and indicators_data.get('ATR') is not None:
+            atr_hist = indicators_data['ATR'][:len(dates_historical)]
+            fig.add_trace(go.Scatter(x=historical_dates, y=atr_hist, name="ATR(14)",
+                                    mode="lines", line=dict(width=1.5, dash='dash'), yaxis="y2"))
+        
+        if 'ADX' in selected_indicators and indicators_data.get('ADX') is not None:
+            adx_hist = indicators_data['ADX'][:len(dates_historical)]
+            fig.add_trace(go.Scatter(x=historical_dates, y=adx_hist, name="ADX(14)",
+                                    mode="lines", line=dict(width=1.5, dash='dash'), yaxis="y2"))
+    
     fig.update_layout(
         title=f"Stock Price Forecast for {ticker}",
         xaxis_title='Date',
         yaxis_title='Price (USD)',
         hovermode='x unified',
         width=700,
-        showlegend=False
+        showlegend=False,
+        yaxis2=dict(
+            title="Oscillators",
+            overlaying="y",
+            side="right"
+        )
     )
     fig.layout.update(xaxis_rangeslider_visible=True)
     st.plotly_chart(fig, key="forecast_chart")
@@ -500,11 +768,49 @@ def forecast():
         if lstm_model is None:
             st.error("Failed to load LSTM model.")
             return
+    
+    # Technical Indicators Selection for Forecast
+    st.subheader("Forecast Technical Indicators")
+    available_indicators = ['RSI', 'MACD', 'EMA', 'Bollinger Bands', 'ATR', 'ADX']
+    selected_indicators = st.multiselect(
+        "Select indicators to display in forecast:",
+        available_indicators,
+        default=[],  # None selected by default
+        key="forecast_indicators"
+    )
+    
+    # Calculate indicators if any are selected, forecast_indicators_data
+    indicators_data = {}
+    if selected_indicators:
+        high_col = find_column_by_keyword(data, "high") or "High"
+        low_col = find_column_by_keyword(data, "low") or "Low"
+        
+        try:
+            indicators_data = calculate_technical_indicators(data, date_col, close_col, high_col, low_col)
+        except Exception as e:
+            st.warning(f"Could not calculate indicators: {e}")
 
     # Generate forecast
     with st.spinner("Generating forecast..."):
         forecast_days = 15
         forecast_values = generate_lstm_forecast(lstm_model, close_prices, forecast_days)
+    
+    # Calculate indicators for forecast if any are selected
+    forecast_indicators_data = {}
+    if selected_indicators:
+        # Combine recent historical prices with forecast to calculate indicators
+        recent_prices = close_prices.tail(30).values  # Use last 30 days for context
+        combined_prices = np.concatenate([recent_prices, forecast_values])
+        
+        try:
+            all_indicators = calculate_indicators_for_series(combined_prices)
+            # Extract only the forecast period indicators (skip the historical portion)
+            forecast_indicators_data = {
+                key: value[len(recent_prices):].reset_index(drop=True) 
+                for key, value in all_indicators.items() if value is not None
+            }
+        except Exception as e:
+            st.warning(f"Could not calculate forecast indicators: {e}")
     
     # Create scaler for accuracy calculation
     scaler = MinMaxScaler(feature_range=(0, 1))
@@ -519,7 +825,8 @@ def forecast():
     forecast_dates = pd.date_range(start=last_date, periods=forecast_days, freq='D')
     
     # Plot forecast data
-    plot_forecast_data(dates.values, close_prices.values, forecast_dates, forecast_values, trading_accuracy)
+    plot_forecast_data(dates.values, close_prices.values, forecast_dates, forecast_values, trading_accuracy,
+                       selected_indicators, indicators_data, forecast_indicators_data)
     
     # Display forecast as table
     st.subheader("Forecast Data")
