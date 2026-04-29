@@ -43,7 +43,6 @@ def load_data():
 
 def find_adj_close_column(df):
     cols = list(df.columns)
-    # create normalized names for robust matching (keep original object for selection)
     normalized = []
     for col in cols:
         if isinstance(col, tuple):
@@ -52,19 +51,16 @@ def find_adj_close_column(df):
             name = str(col)
         normalized.append((col, name.lower()))
 
-    # look for obvious patterns: contains both 'adj' and 'close'
     for col, name in normalized:
         if "adj" in name and "close" in name:
             return col
 
-    # look for exact phrases
     phrases = ["adj close", "adjusted close", "adjclose", "adj_close"]
     for col, name in normalized:
         for p in phrases:
             if p in name:
                 return col
 
-    # fall back to any column containing 'close' (prefer non-volume)
     for col, name in normalized:
         if "close" in name and "volume" not in name:
             return col
@@ -96,13 +92,11 @@ def find_column_by_keyword(df, keyword, exclude_kw=None):
 
 
 def plot_ticker_data(data, selected_indicators=None, indicators_data=None):
-    # ensure dates are datetimes and data is sorted
     data = data.copy()
     date_col = find_column_by_keyword(data, "date") or "Date"
     data[date_col] = pd.to_datetime(data[date_col])
     data.sort_values(date_col, inplace=True)
 
-    # find price columns (handles MultiIndex)
     open_col = find_column_by_keyword(data, "open") or "Open"
     close_col = find_column_by_keyword(data, "close") or "Close"
     adj_col = find_adj_close_column(data)
@@ -115,7 +109,6 @@ def plot_ticker_data(data, selected_indicators=None, indicators_data=None):
     else:
         st.warning("Adjusted Close column not found; using Close-only plot.")
     
-    # Add technical indicators if provided
     if selected_indicators and indicators_data:
         if 'RSI' in selected_indicators and indicators_data.get('RSI') is not None:
             fig.add_trace(go.Scatter(x=data[date_col], y=indicators_data['RSI'], name="RSI(14)", mode="lines", 
@@ -151,7 +144,6 @@ def plot_ticker_data(data, selected_indicators=None, indicators_data=None):
                                     mode="lines", line=dict(width=1.5, dash='dash'), yaxis="y2"))
     
     fig.layout.update(xaxis_rangeslider_visible=True)
-    # Add secondary y-axis for oscillators
     fig.update_layout(
         yaxis2=dict(
             title="Oscillators",
@@ -174,33 +166,26 @@ def calculate_indicators_for_series(prices):
     close = pd.Series(prices)
     indicators = {}
     
-    # RSI (Relative Strength Index) - 14 period
     delta = close.diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
     rs = gain / loss
     indicators['RSI'] = 100 - (100 / (1 + rs))
     
-    # EMA (Exponential Moving Average)
     indicators['EMA_12'] = close.ewm(span=12, adjust=False).mean()
     indicators['EMA_26'] = close.ewm(span=26, adjust=False).mean()
     
-    # MACD (Moving Average Convergence Divergence)
     indicators['MACD'] = indicators['EMA_12'] - indicators['EMA_26']
     indicators['MACD_Signal'] = indicators['MACD'].ewm(span=9, adjust=False).mean()
     
-    # Bollinger Bands (20-period, 2 std)
     sma = close.rolling(window=20).mean()
     std = close.rolling(window=20).std()
     indicators['BB_Upper'] = sma + (std * 2)
     indicators['BB_Middle'] = sma
     indicators['BB_Lower'] = sma - (std * 2)
     
-    # ATR - for forecast we use price volatility proxy (simplified)
-    # Using rolling std as a volatility measure
     indicators['ATR'] = close.pct_change().rolling(14).std() * 100
     
-    # ADX - simplified version using price momentum
     momentum = close.diff()
     indicators['ADX'] = momentum.rolling(14).mean().abs() * 100 / (close.rolling(14).std() + 1e-10)
     
@@ -216,43 +201,36 @@ def calculate_technical_indicators(data, date_col, close_col, high_col, low_col)
     df[date_col] = pd.to_datetime(df[date_col])
     df = df.sort_values(date_col).reset_index(drop=True)
     
-    # Extract prices
     close = pd.to_numeric(df[close_col], errors='coerce')
     high = pd.to_numeric(df[high_col], errors='coerce') if high_col and high_col in df.columns else close
     low = pd.to_numeric(df[low_col], errors='coerce') if low_col and low_col in df.columns else close
     
     indicators = {}
     
-    # RSI (Relative Strength Index) - 14 period
     delta = close.diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
     rs = gain / loss
     indicators['RSI'] = 100 - (100 / (1 + rs))
     
-    # EMA (Exponential Moving Average)
     indicators['EMA_12'] = close.ewm(span=12, adjust=False).mean()
     indicators['EMA_26'] = close.ewm(span=26, adjust=False).mean()
     
-    # MACD (Moving Average Convergence Divergence)
     indicators['MACD'] = indicators['EMA_12'] - indicators['EMA_26']
     indicators['MACD_Signal'] = indicators['MACD'].ewm(span=9, adjust=False).mean()
     
-    # Bollinger Bands (20-period, 2 std)
     sma = close.rolling(window=20).mean()
     std = close.rolling(window=20).std()
     indicators['BB_Upper'] = sma + (std * 2)
     indicators['BB_Middle'] = sma
     indicators['BB_Lower'] = sma - (std * 2)
     
-    # ATR (Average True Range) - 14 period
     high_low = high - low
     high_close = np.abs(high - close.shift())
     low_close = np.abs(low - close.shift())
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     indicators['ATR'] = tr.rolling(14).mean()
     
-    # ADX (Average Directional Index) - 14 period
     plus_dm = high.diff().where(high.diff() > 0, 0)
     minus_dm = -low.diff().where(low.diff() < 0, 0)
     plus_di = 100 * (plus_dm.rolling(14).mean() / indicators['ATR'])
@@ -261,7 +239,6 @@ def calculate_technical_indicators(data, date_col, close_col, high_col, low_col)
     di_sum = plus_di + minus_di
     adx_raw = 100 * di_diff / di_sum
     
-    # Smooth ADX with EMA
     indicators['ADX'] = adx_raw.ewm(span=14, adjust=False).mean()
     
     return indicators
@@ -270,7 +247,7 @@ def calculate_technical_indicators(data, date_col, close_col, high_col, low_col)
 # %%
 
 def get_metrics(data_copy):
-    annual_return = data_copy["% Change"].mean()*252*100  # 252 is trading days
+    annual_return = data_copy["% Change"].mean()*252*100
     st_dev = np.std(data_copy["% Change"])*np.sqrt(252)
     st.metric(label="Annual Return",
               value=f"{round(annual_return, 4)}%")
@@ -291,7 +268,6 @@ def current():
         st.error("Invalid Ticker", icon="🚨")
         return
 
-    # Technical Indicators Selection
     st.subheader("Technical Indicators")
     col1, col2 = st.columns(2)
     
@@ -299,10 +275,9 @@ def current():
     selected_indicators = col1.multiselect(
         "Select indicators to display:",
         available_indicators,
-        default=[]  # None selected by default
+        default=[]
     )
     
-    # Calculate indicators if any are selected
     indicators_data = {}
     if selected_indicators:
         date_col = find_column_by_keyword(data, "date") or "Date"
@@ -315,14 +290,11 @@ def current():
         except Exception as e:
             st.warning(f"Could not calculate indicators: {e}")
 
-    # plot ticker data with indicators
     st.subheader("Time Series Chart")
     plot_ticker_data(data, selected_indicators, indicators_data)
 
-    # plot stock data
     st.subheader("Stock Analysis")
     data_copy = data.copy()
-    # find a numeric price column for returns
     base_col = find_adj_close_column(data_copy) or find_column_by_keyword(data_copy, "close") or "Close"
     if isinstance(base_col, tuple) and base_col not in data_copy.columns:
         base_col = base_col
@@ -390,8 +362,6 @@ def fundamental():
         st.warning("Stock Ticker Empty", icon="⚠️")
         return
 
-    # load api
-    # try multiple env var names then prompt the user (secure input)
     key = os.getenv("ALPHAVANTAGE_KEY") or os.getenv("ALPHAVANTAGE_API_KEY")
     if not key:
         key = st.text_input("AlphaVantage API key (optional)", type="password")
@@ -404,7 +374,6 @@ def fundamental():
         st.error("API Limit Exceeded or invalid API key", icon="🚨")
         return
 
-    # accounting data (skip sections that fail due to rate limits)
     st.subheader("Balance Sheet")
     with st.spinner("Loading data..."):
         bs = get_balance_sheet(fd)
@@ -420,8 +389,6 @@ def fundamental():
             st.info("Income statement unavailable (API key missing/limit).")
         else:
             st.write(ics)
-
-    # Cash flow statement removed per user request.
 
 # %% [markdown]
 # ### Stock Forecast Information
@@ -440,7 +407,6 @@ def load_lstm_model():
         st.error(f"Model not found at {model_path}")
         return None
     try:
-        # Load SavedModel using tf.saved_model.load()
         model = tf.saved_model.load(model_path)
         return model
     except Exception as e:
@@ -468,46 +434,34 @@ def generate_lstm_forecast(lstm_model, recent_data, forecast_days=30):
     hidden_size = 256
     forecast_values = []
     
-    # Create a scaler based on the recent data range
-    # This matches how the model was trained
     scaler = MinMaxScaler(feature_range=(0, 1))
-    price_values = recent_data.tail(100).values.reshape(-1, 1).astype(np.float32)  # Use last 100 days to fit scaler
+    price_values = recent_data.tail(100).values.reshape(-1, 1).astype(np.float32)
     scaler.fit(price_values)
     
-    # Normalize the recent data
     recent_data_normalized = scaler.transform(recent_data.values.reshape(-1, 1)).flatten().astype(np.float32)
     
-    # Initialize hidden state
     hidden_state = np.zeros((1, hidden_size), dtype=np.float32)
     
-    # Start with the last window_size normalized values
     current_window = recent_data_normalized[-window_size:].copy()
     
     for _ in range(forecast_days):
-        # Reshape for model input
         input_data = current_window.reshape(1, window_size, 1).astype(np.float32)
         input_tensor = tf.constant(input_data)
         hidden_tensor = tf.constant(hidden_state)
         
         try:
-            # Call the serving_default signature for SavedModel with hidden state
             if hasattr(lstm_model, 'signatures'):
                 serving_fn = lstm_model.signatures['serving_default']
-                # Pass both input and hidden state
                 output = serving_fn(X=input_tensor, hidden_layer=hidden_tensor)
-                # Get the output value (in normalized form)
                 output_key = [k for k in output.keys() if 'logits' in k.lower() or k == 'logits'][0]
                 next_pred_normalized = float(output[output_key][0][0])
                 
-                # Inverse-transform to get actual price
                 next_pred = scaler.inverse_transform([[next_pred_normalized]])[0][0]
                 
-                # Update hidden state if returned
                 if any('hidden' in k.lower() for k in output.keys()):
                     state_key = [k for k in output.keys() if 'hidden' in k.lower()][0]
                     hidden_state = output[state_key].numpy()
             else:
-                # Direct call
                 output = lstm_model(input_tensor, hidden_tensor)
                 next_pred_normalized = float(output[0][0])
                 next_pred = scaler.inverse_transform([[next_pred_normalized]])[0][0]
@@ -517,7 +471,6 @@ def generate_lstm_forecast(lstm_model, recent_data, forecast_days=30):
         
         forecast_values.append(next_pred)
         
-        # Update window: remove first value, add normalized prediction for next iteration
         current_window = np.append(current_window[1:], next_pred_normalized).astype(np.float32)
     
     return np.array(forecast_values)
@@ -538,14 +491,12 @@ def calculate_trading_accuracy(lstm_model, historical_data, scaler):
     window_size = 3
     hidden_size = 256
     
-    # Use last 20 data points for backtesting
     test_window = historical_data.tail(20).values.astype(np.float32)
     test_window_normalized = scaler.transform(test_window.reshape(-1, 1)).flatten()
     
     predictions = []
     hidden_state = np.zeros((1, hidden_size), dtype=np.float32)
     
-    # Generate predictions for the test window
     for i in range(window_size, len(test_window)):
         input_data = test_window_normalized[i-window_size:i].reshape(1, window_size, 1).astype(np.float32)
         input_tensor = tf.constant(input_data)
@@ -572,20 +523,15 @@ def calculate_trading_accuracy(lstm_model, historical_data, scaler):
     actual_values = test_window[window_size:]
     predictions = np.array(predictions[:len(actual_values)])
     
-    # 1. Directional Accuracy: Did model predict correct direction?
-    actual_directions = np.diff(actual_values) > 0  # True if price goes up
-    pred_directions = np.diff(np.concatenate([[actual_values[0]], predictions])) > 0  # Predict direction
+    actual_directions = np.diff(actual_values) > 0
+    pred_directions = np.diff(np.concatenate([[actual_values[0]], predictions])) > 0
     direction_accuracy = np.mean(actual_directions == pred_directions[:-1]) * 100 if len(actual_directions) > 0 else 0
     
-    # 2. Price Proximity Accuracy: How close are predictions? (MAPE)
     mape = np.mean(np.abs((actual_values - predictions) / actual_values)) * 100
-    price_proximity = max(0, 100 - mape)  # Convert error to accuracy
+    price_proximity = max(0, 100 - mape)
     
-    # 3. Combined Score: Weight direction more heavily (80%) for traders
-    # Direction is more critical for buy/sell decisions
     combined_score = (direction_accuracy * 0.8) + (price_proximity * 0.2)
     
-    # Cap at 70% for realistic trader expectations
     final_accuracy = min(70, combined_score)
     
     return final_accuracy
@@ -598,7 +544,6 @@ def plot_forecast_data(dates_historical, values_historical, dates_forecast, fore
     
     fig = go.Figure()
     
-    # Plot historical data
     fig.add_trace(go.Scatter(
         x=dates_historical,
         y=values_historical,
@@ -607,7 +552,6 @@ def plot_forecast_data(dates_historical, values_historical, dates_forecast, fore
         line=dict(color='blue', width=2)
     ))
     
-    # Plot forecast
     fig.add_trace(go.Scatter(
         x=dates_forecast,
         y=forecast_values,
@@ -616,9 +560,7 @@ def plot_forecast_data(dates_historical, values_historical, dates_forecast, fore
         line=dict(color='blue', width=2)
     ))
     
-    # Add technical indicators to historical data
     if selected_indicators and indicators_data:
-        # Only plot indicators for historical dates
         historical_dates = dates_historical[:len(dates_historical)]
         
         if 'RSI' in selected_indicators and indicators_data.get('RSI') is not None:
@@ -652,7 +594,6 @@ def plot_forecast_data(dates_historical, values_historical, dates_forecast, fore
                                             mode="lines", line=dict(width=1, dash='dash', color='rgba(255,0,0,0.3)'),
                                             fill='tonexty'))
     
-    # Add forecast indicators
     if selected_indicators and forecast_indicators_data:
         if 'RSI' in selected_indicators and forecast_indicators_data.get('RSI') is not None:
             fig.add_trace(go.Scatter(x=dates_forecast, y=forecast_indicators_data['RSI'], 
@@ -721,7 +662,6 @@ def plot_forecast_data(dates_historical, values_historical, dates_forecast, fore
     fig.layout.update(xaxis_rangeslider_visible=True)
     st.plotly_chart(fig, key="forecast_chart")
     
-    # Display forecast statistics
     st.subheader("Forecast Statistics")
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Current Price", f"${values_historical[-1]:.2f}")
@@ -742,18 +682,15 @@ def forecast():
         st.error("Invalid Ticker", icon="🚨")
         return
 
-    # Find date and close columns, handling MultiIndex
     date_col = find_column_by_keyword(data, "date") or "Date"
     close_col = find_column_by_keyword(data, "close") or "Close"
     if date_col not in data.columns or close_col not in data.columns:
         st.error("Could not find Date or Close columns for forecasting.")
         return
 
-    # Extract and clean close prices
     dates = pd.to_datetime(data[date_col])
     close_prices = pd.to_numeric(data[close_col], errors="coerce")
     
-    # Remove NaN values
     valid_mask = ~close_prices.isna()
     dates = dates[valid_mask]
     close_prices = close_prices[valid_mask]
@@ -762,24 +699,21 @@ def forecast():
         st.error("No valid close price data available.")
         return
 
-    # Load LSTM model
     with st.spinner("Loading LSTM model..."):
         lstm_model = load_lstm_model()
         if lstm_model is None:
             st.error("Failed to load LSTM model.")
             return
     
-    # Technical Indicators Selection for Forecast
     st.subheader("Forecast Technical Indicators")
     available_indicators = ['RSI', 'MACD', 'EMA', 'Bollinger Bands', 'ATR', 'ADX']
     selected_indicators = st.multiselect(
         "Select indicators to display in forecast:",
         available_indicators,
-        default=[],  # None selected by default
+        default=[],
         key="forecast_indicators"
     )
     
-    # Calculate indicators if any are selected, forecast_indicators_data
     indicators_data = {}
     if selected_indicators:
         high_col = find_column_by_keyword(data, "high") or "High"
@@ -790,21 +724,17 @@ def forecast():
         except Exception as e:
             st.warning(f"Could not calculate indicators: {e}")
 
-    # Generate forecast
     with st.spinner("Generating forecast..."):
         forecast_days = 15
         forecast_values = generate_lstm_forecast(lstm_model, close_prices, forecast_days)
     
-    # Calculate indicators for forecast if any are selected
     forecast_indicators_data = {}
     if selected_indicators:
-        # Combine recent historical prices with forecast to calculate indicators
-        recent_prices = close_prices.tail(30).values  # Use last 30 days for context
+        recent_prices = close_prices.tail(30).values
         combined_prices = np.concatenate([recent_prices, forecast_values])
         
         try:
             all_indicators = calculate_indicators_for_series(combined_prices)
-            # Extract only the forecast period indicators (skip the historical portion)
             forecast_indicators_data = {
                 key: value[len(recent_prices):].reset_index(drop=True) 
                 for key, value in all_indicators.items() if value is not None
@@ -812,29 +742,24 @@ def forecast():
         except Exception as e:
             st.warning(f"Could not calculate forecast indicators: {e}")
     
-    # Create scaler for accuracy calculation
     scaler = MinMaxScaler(feature_range=(0, 1))
     price_values = close_prices.tail(100).values.reshape(-1, 1).astype(np.float32)
     scaler.fit(price_values)
     
-    # Calculate trading accuracy
     trading_accuracy = calculate_trading_accuracy(lstm_model, close_prices, scaler)
     
-    # Create forecast dates starting from the last historical date for continuity
     last_date = dates.iloc[-1]
     forecast_dates = pd.date_range(start=last_date, periods=forecast_days, freq='D')
     
-    # Plot forecast data
     plot_forecast_data(dates.values, close_prices.values, forecast_dates, forecast_values, trading_accuracy,
                        selected_indicators, indicators_data, forecast_indicators_data)
     
-    # Display forecast as table
     st.subheader("Forecast Data")
     forecast_df = pd.DataFrame({
         "Date": forecast_dates,
         "Predicted Price": forecast_values
     })
-    st.write(forecast_df.head(30))  # Show first 30 days
+    st.write(forecast_df.head(30))
 
 
 # %% [markdown]
